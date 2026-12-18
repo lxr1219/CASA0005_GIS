@@ -1,0 +1,285 @@
+---
+title: "student number: 26051619"
+---
+## Originality declaration  
+
+I, Liu Xuanrui, confirm that the work presented in this assessment is my own. Where information has been derived from other sources, I confirm that this has been indicated in the work.
+
+## AI declaration
+
+## Initial project scope
+
+- **Background**
+  Anti-social behaviour (ASB) affects how people experience their neighbourhoods. The Crime and Policing Act 2026 factsheet identifies gaps in ASB reporting, including incidents reported to local authorities and housing providers. This project uses police records to examine how ASB rates vary across Greater London and whether they are associated with local employment histories (Home Office and Ministry of Justice, 2026).
+
+- **Research question and hypothesis**
+  Across Greater London’s Middle Layer Super Output Areas (MSOAs), is the rate of police-recorded ASB associated with the share of non-employed residents who had either not worked in the previous 12 months or never worked? 
+  I hypothesise that the two measures are associated, without assuming the direction of the relationship.
+
+- **Data and coverage**  
+  I use police records from October 2025 to September 2026, the Greater London and 2021 MSOA boundaries, and Census 2021 tables TS065 and TS001. The police records describe incidents recorded by police, and the census measures predate the incident data.
+- **Data preparation and analysis**  
+  I assign recorded incidents to MSOAs, calculate ASB rates per 1,000 usual residents and use maps to compare the two indicators across London. A scatterplot and Spearman’s rank correlation describe the direction and strength of the association across MSOAs.
+
+## Data and methods
+
+### Setup
+
+```{r setup, message=FALSE}
+# Load packages for data preparation, spatial analysis and plotting.
+library(readr)
+library(dplyr)
+library(sf)
+library(ggplot2)
+```
+
+### Census data
+
+I use TS065 to calculate the percentage of non-employed residents aged 16 and over who had not worked in the previous 12 months or had never worked. TS001 supplies the usual resident population used to calculate the ASB rate.
+
+```{r read-census}
+# Read the Census 2021 employment history and population tables.
+employment <- read_csv(
+  "data/ASB/census/unemployment-history/census2021-ts065-msoa.csv",
+  show_col_types = FALSE
+)
+
+population <- read_csv(
+  "data/ASB/census/usual-residents/census2021-ts001-msoa.csv",
+  show_col_types = FALSE
+)
+```
+
+```{r prepare-census}
+# Calculate the employment history indicator and join the census tables by MSOA code.
+employment_msoa <- employment |>
+  transmute(
+    msoa_code = `geography code`,
+    not_employed_total = `Unemployment history: Total: All usual residents aged 16 years and over not in employment the week before the census`,
+    not_worked_last_12m = `Unemployment history: Not in employment: Not worked in the last 12 months`,
+    never_worked = `Unemployment history: Not in employment: Never worked`,
+    pct_no_work_last_12m = if_else(
+      not_employed_total > 0,
+      100 * (not_worked_last_12m + never_worked) / not_employed_total,
+      NA_real_
+    )
+  )
+
+population_msoa <- population |>
+  transmute(
+    msoa_code = `geography code`,
+    population_total = `Residence type: Total; measures: Value`
+  )
+
+# Check that the MSOA code is unique in each table before joining.
+stopifnot(
+  anyDuplicated(employment_msoa$msoa_code) == 0,
+  anyDuplicated(population_msoa$msoa_code) == 0
+)
+
+census_msoa <- employment_msoa |>
+  left_join(population_msoa, by = "msoa_code")
+```
+
+### Greater London boundaries
+
+I selected MSOAs whose centroids fell within Greater London and retained the full polygon for each selected area.
+
+```{r select-london-msoas}
+# Select MSOAs whose centroids fall within the Greater London boundary.
+london_boundary <- st_read(
+  "data/ASB/London-boundary/London_GLA_Boundary.shp",
+  quiet = TRUE
+) |>
+  st_transform(27700) |>
+  st_make_valid()
+
+msoa_boundary <- st_read(
+  "data/ASB/2021_MSOA_Boundary/BFC_2021_Middle-layer_Super_Output_Area_(Boundary).shp",
+  quiet = TRUE
+) |>
+  st_transform(27700)
+
+london_outline <- st_union(st_geometry(london_boundary))
+msoa_centres <- st_centroid(st_geometry(msoa_boundary))
+
+in_london <- lengths(st_within(msoa_centres, london_outline)) > 0
+london_msoa <- msoa_boundary[in_london, ]
+```
+```{r check-london-boundaries, include=FALSE}
+# Check the number, fields and geometry of the selected MSOAs.
+nrow(london_msoa)
+names(london_msoa)
+plot(st_geometry(london_msoa))
+```
+
+I joined the Census 2021 employment history and population data to the Greater London MSOA boundaries using the 2021 MSOA code.
+
+```{r join-london-census}
+# Join census measures to the London MSOA boundaries and check coverage.
+london_msoa_census <- london_msoa |>
+  mutate(msoa_code = CODE) |>
+  left_join(census_msoa, by = "msoa_code")
+
+stopifnot(
+  nrow(london_msoa_census) == nrow(london_msoa),
+  !anyNA(london_msoa_census$population_total),
+  !anyNA(london_msoa_census$pct_no_work_last_12m)
+)
+```
+
+### Police records and incident rates
+
+```{r read-police-records}
+# Read the twelve monthly police files and retain ASB records.
+study_months <- format(
+  seq(as.Date("2025-10-01"), by = "month", length.out = 12),
+  "%Y-%m"
+)
+
+police_files <- file.path(
+  "data/ASB/2025-2026-police-data",
+  paste0(study_months, "-metropolitan-street.csv")
+)
+
+stopifnot(all(file.exists(police_files)))
+
+police <- read_csv(
+  police_files,
+  col_types = cols_only(
+    Month = col_character(),
+    Longitude = col_double(),
+    Latitude = col_double(),
+    `Crime type` = col_character()
+  )
+)
+
+asb <- police |>
+  filter(`Crime type` == "Anti-social behaviour")
+```
+
+I converted the ASB records to spatial points and counted incidents that matched exactly one Greater London MSOA.
+
+```{r calculate-asb-rates}
+# Match ASB points to MSOAs and calculate recorded incidents per 1,000 residents.
+asb_points <- st_as_sf(
+  asb,
+  coords = c("Longitude", "Latitude"),
+  crs = 4326
+) |>
+  st_transform(st_crs(london_msoa_census))
+
+msoa_matches <- st_intersects(asb_points, london_msoa_census)
+n_matches <- lengths(msoa_matches)
+
+matched_msoa_rows <- unlist(
+  msoa_matches[n_matches == 1],
+  use.names = FALSE
+)
+
+asb_counts <- tibble::tibble(
+  msoa_code = london_msoa_census$msoa_code[matched_msoa_rows]
+) |>
+  count(msoa_code, name = "asb_count")
+
+london_analysis <- london_msoa_census |>
+  left_join(asb_counts, by = "msoa_code") |>
+  mutate(
+    asb_count = coalesce(asb_count, 0L),
+    asb_per_1000 = 1000 * asb_count / population_total
+  )
+
+stopifnot(sum(london_analysis$asb_count) == sum(n_matches == 1))
+```
+
+All 233,015 ASB records from October 2025 to September 2026 had coordinates. Of these, 232,932 matched one of the 1,002 Greater London MSOAs. I excluded the 83 records that did not match any selected MSOA.
+
+## Results
+
+### Recorded ASB rates
+
+Figure 1 shows recorded incidents per 1,000 usual residents using Census 2021 population counts. The colour scale uses a square-root transformation to make differences at the lower end of the distribution easier to see.
+
+```{r map-asb, fig.width=7, fig.height=5.1, fig.align='center'}
+# Map recorded ASB incidents per 1,000 usual residents.
+ggplot(london_analysis) +
+  geom_sf(aes(fill = asb_per_1000), colour = NA) +
+  scale_fill_viridis_c(
+    name = "Incidents per\n1,000 residents",
+    transform = "sqrt",
+    breaks = c(10, 30, 75, 150, 300)
+  ) +
+  coord_sf(datum = NA) +
+  labs(
+    title = "Figure 1. Police-recorded ASB rates across Greater London",
+    subtitle = "October 2025 to September 2026, by MSOA",
+    caption = "Sources: Metropolitan Police street-level records and Census 2021."
+  ) +
+  theme_void()
+```
+The median recorded ASB rate across London MSOAs was 21.9 incidents per 1,000 usual residents. Westminster 018 had the highest rate, at 325.8, followed by Westminster 013 at 195.1. Other high rates were observed in parts of Camden, Hillingdon and Lambeth.
+
+### Employment history
+
+Figure 2 shows the percentage of non-employed residents aged 16 and over who had not worked in the previous 12 months or had never worked. It uses the same MSOA boundaries as the ASB map.
+
+```{r map-employment, fig.width=7, fig.height=5.1, fig.align='center'}
+# Map the share of non-employed residents with no work in the previous year.
+ggplot(london_analysis) +
+  geom_sf(aes(fill = pct_no_work_last_12m), colour = NA) +
+  scale_fill_viridis_c(
+    name = "% of non-employed\nresidents aged 16+"
+  ) +
+  coord_sf(datum = NA) +
+  labs(
+    title = "Figure 2. Employment histories across Greater London",
+    subtitle = "Non-employed residents who had not worked in the past year or had never worked",
+    caption = "Source: Census 2021, TS065. Boundaries represent MSOAs."
+  ) +
+  theme_void()
+```
+Several relatively low values appear in central London, while higher values are visible in several outer areas, including along the eastern edge. Comparing this map with Figure 1 shows that the highest values of the two indicators do not occur in the same places.
+
+### Association between employment history and ASB
+
+Figure 3 compares the employment history indicator with the recorded ASB rate. Each point represents one MSOA.
+
+```{r plot-association, fig.width=7, fig.height=4.3, fig.align='center'}
+# Plot the employment history indicator against recorded ASB rates.
+ggplot(
+  london_analysis,
+  aes(x = pct_no_work_last_12m, y = asb_per_1000)
+) +
+  geom_point(alpha = 0.35, size = 1.5, colour = "#245B78") +
+  labs(
+    title = "Figure 3. Employment history and recorded ASB rates",
+    x = "Non-employed residents with no work in the past 12 months (%)",
+    y = "Recorded ASB incidents per 1,000 usual residents"
+  ) +
+  theme_minimal()
+```
+```{r calculate-spearman}
+# Calculate Spearman’s rank correlation as a descriptive measure of association.
+asb_employment_rho <- cor(
+  london_analysis$pct_no_work_last_12m,
+  london_analysis$asb_per_1000,
+  method = "spearman"
+)
+```
+
+The employment history indicator and recorded ASB rates showed a moderate negative association across the 1,002 MSOAs (Spearman’s ρ = `r sprintf("%.3f", asb_employment_rho)`). Areas where a higher share of non-employed residents had not worked in the previous 12 months or had never worked tended to have lower recorded ASB rates.
+
+## Discussion
+
+The association describes a pattern across neighbourhoods. The employment history indicator measures the composition of the non-employed population in 2021. Areas with different age structures may therefore have different values even if their local labour markets are similar. The analysis also compares 2021 employment histories with ASB records from 2025–2026, so changes in neighbourhood populations and employment during that period could affect the relationship.
+
+Westminster 018 illustrates a limitation of the ASB rate. The numerator counts incidents recorded at locations within the MSOA, while the denominator counts usual residents. Commuters and visitors may increase the number of people present in busy areas without appearing in the denominator. The rate is therefore useful for describing the volume of recorded incidents relative to the resident population, but it cannot estimate an individual resident’s risk of experiencing ASB. The police data also capture only incidents recorded by police. Reports made to other local agencies may give a different picture (Home Office and Ministry of Justice, 2026).
+
+For the Mayor, the findings support using high recorded rates to identify areas for further investigation. In areas such as Westminster, a useful next step would be to examine when and where incidents are concentrated and compare police records with reports to councils or housing providers. This would help distinguish places with sustained neighbourhood concerns from places where recorded incidents may be linked to high visitor numbers or particular times of day. The area-level relationship provides limited grounds for targeting interventions based on residents’ employment histories.
+
+## Conclusion
+Across Greater London’s 1,002 MSOAs, areas with a higher share of non-employed residents who had not worked in the previous 12 months or had never worked tended to have lower rates of police-recorded ASB. The analysis describes a neighbourhood-level association between employment histories recorded in the 2021 Census and ASB incidents recorded from October 2025 to September 2026.
+
+One question is whether this relationship is similar across different types of neighbourhood. Westminster 018, for example, recorded 325.8 incidents per 1,000 usual residents. In central areas, commuters and visitors may contribute to the number of people present, while the denominator counts only usual residents. At the same time, the employment history indicator can vary with the age composition of the non-employed population. These differences could influence the overall relationship. A follow-up analysis could compare areas with similar age profiles and levels of daytime activity to see whether the negative pattern persists.
+
+For the Mayor, the maps can help identify areas where recorded ASB warrants further investigation. A useful next step would be to compare police records with council reports and information on when and where incidents occur before deciding how to respond.
